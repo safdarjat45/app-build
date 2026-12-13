@@ -1,0 +1,62 @@
+name: Build TestDeck APK
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Private source repo (under safdarjat45)"
+        required: true
+        default: "testmaker-app"
+      ref:
+        description: "Branch, tag or commit to build"
+        required: true
+        default: "main"
+permissions:
+  contents: write
+# One build at a time so an older run can never overwrite a newer asset.
+concurrency:
+  group: build-testdeck
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out private source repo
+        uses: actions/checkout@v4
+        with:
+          repository: safdarjat45/${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          path: source
+          persist-credentials: false
+      - name: Record source commit
+        id: src
+        run: echo "sha=$(git -C source rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build unsigned release APK
+        working-directory: source
+        run: ./gradlew assembleRelease --no-daemon
+      - name: Encrypt unsigned APK
+        env:
+          APK_PASSPHRASE: ${{ secrets.APK_PASSPHRASE }}
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -salt \
+            -in source/app/build/outputs/apk/release/app-release-unsigned.apk \
+            -out testdeck-unsigned.apk.enc \
+            -pass env:APK_PASSPHRASE
+      # Release assets do not count against the Actions artifact storage quota.
+      # Only the encrypted APK is published; decrypt and sign locally.
+      - name: Publish encrypted APK as release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view latest-build --repo "${{ github.repository }}" >/dev/null 2>&1 || \
+            gh release create latest-build --repo "${{ github.repository }}" --prerelease \
+              --title "Latest build" \
+              --notes "Encrypted unsigned APK. Decrypt and sign locally before installing."
+          gh release upload latest-build testdeck-unsigned.apk.enc \
+            --repo "${{ github.repository }}" --clobber
+          gh release edit latest-build --repo "${{ github.repository }}" \
+            --notes "Encrypted unsigned APK from build run ${{ github.run_number }} (source repo ${{ inputs.repo }}, source commit ${{ steps.src.outputs.sha }}). Decrypt and sign locally before installing."
