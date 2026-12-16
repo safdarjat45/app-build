@@ -40,9 +40,43 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Cache Gradle dependencies + wrapper so repeat builds download almost
+      # nothing from Maven Central (avoids HTTP 429 rate limits). Keyed by
+      # the source repo's build files; restore-keys falls back to the most
+      # recent cache for the same repo when dependencies change slightly.
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ inputs.repo }}-${{ hashFiles('source/**/*.gradle*', 'source/**/gradle-wrapper.properties', 'source/**/libs.versions.toml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ inputs.repo }}-
+            gradle-${{ runner.os }}-
       - name: Build unsigned release APK
         working-directory: source
-        run: ./gradlew assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          # Retry ONLY on Maven Central 429 (rate limit), with backoff.
+          # Real compile errors fail immediately, no wasted retries.
+          attempt=1
+          while true; do
+            if ./gradlew assembleRelease --no-daemon --max-workers=2 \
+                -Dorg.gradle.internal.repository.max.retries=5 \
+                -Dorg.gradle.internal.repository.initial.backoff=5000 \
+                2>&1 | tee /tmp/gradle-build.log; then
+              break
+            fi
+            if [ "$attempt" -ge 3 ] || ! grep -qiE '429|Too Many Requests' /tmp/gradle-build.log; then
+              echo "Build failed (attempt $attempt), not a retryable 429."
+              exit 1
+            fi
+            wait=$((attempt * 60))
+            echo "Maven Central 429 on attempt $attempt; waiting ${wait}s before retry..."
+            sleep "$wait"
+            attempt=$((attempt + 1))
+          done
       # Public-key encryption: a random one-time session passphrase encrypts
       # the APK; the passphrase itself is encrypted with the RSA public key
       # committed in this repo. Only the matching private key (kept locally,
